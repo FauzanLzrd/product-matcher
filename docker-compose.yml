@@ -1,0 +1,16 @@
+version: '3.11'
+
+services:
+  product-matcher:
+    build: .
+    image: product-matcher:latest
+    container_name: product-matcher
+    volumes:
+      - ./output:/app/output
+    command: >
+      python3 main.py
+      --client dataset/competitor_a_products.csv
+      --competitor dataset/competitor_b_products.csv
+      --output output/result.json
+      --min-confidence 0.5
+      --sample-size 50
