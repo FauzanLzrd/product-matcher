@@ -19,15 +19,12 @@ DEFAULT_GUARDRAIL_CONFIG = {
     'tolerance': {
         'net_weight_ml': 0.1,      # 10% tolerance for weight/volume
         'price_normalized_usd': 0.5,  # 50% tolerance for price
-        'title_core': 0.3,         # 30% minimum title similarity
     },
     'enabled': [
-        'gtin',
-        'brand',
-        'perfume_concentration',
-        'net_weight_ml',
         'is_set',
-        'title_core',  # Added for non-GTIN matching
+        'net_weight_ml',
+        'price_normalized_usd',
+        'perfume_concentration',
     ],
 }
 
@@ -35,84 +32,6 @@ DEFAULT_GUARDRAIL_CONFIG = {
 # ============================================================================
 # Guardrail Functions
 # ============================================================================
-
-def check_gtin_mismatch(
-    client_product: Dict,
-    competitor_product: Dict,
-    tolerance: float = 0.0
-) -> Tuple[bool, str]:
-    """
-    Check for GTIN mismatch between client and competitor products.
-    
-    If both products have GTINs and they don't match, this is a hard rejection.
-    
-    Args:
-        client_product: Normalized client product
-        competitor_product: Normalized competitor product
-        tolerance: Not used for GTIN (exact match required)
-        
-    Returns:
-        Tuple of (passed, reason)
-        
-    Examples:
-        - client GTIN="123", competitor GTIN="123" → (True, "")
-        - client GTIN="123", competitor GTIN="456" → (False, "gtin_mismatch")
-    """
-    client_gtin = client_product.get('gtin', '')
-    competitor_gtin = competitor_product.get('gtin', '')
-    
-    # If both have GTINs, they must match
-    if client_gtin and competitor_gtin:
-        if client_gtin != competitor_gtin:
-            return False, "gtin_mismatch"
-    
-    return True, ""
-
-
-def check_brand_mismatch(
-    client_product: Dict,
-    competitor_product: Dict,
-    tolerance: float = 0.0
-) -> Tuple[bool, str]:
-    """
-    Check for brand mismatch between client and competitor products.
-    
-    If both products have GTINs and they match, brands must also match.
-    If GTINs are absent or don't match, brand guardrail is disabled to allow
-    fuzzy matching based on title similarity and other signals.
-    
-    Args:
-        client_product: Normalized client product
-        competitor_product: Normalized competitor product
-        tolerance: Not used for brand (exact match required)
-        
-    Returns:
-        Tuple of (passed, reason)
-        
-    Examples:
-        - client GTIN="123", competitor GTIN="123", brands match → (True, "")
-        - client GTIN="123", competitor GTIN="123", brands differ → (False, "brand_mismatch")
-        - client GTIN="", competitor GTIN="" → (True, "") (guardrail disabled)
-        - client GTIN="123", competitor GTIN="456" → (True, "") (guardrail disabled)
-    """
-    client_gtin = client_product.get('gtin', '')
-    competitor_gtin = competitor_product.get('gtin', '')
-    
-    # Only enforce brand guardrail if GTINs are present and match
-    # This allows fuzzy matching for non-GTIN products
-    if client_gtin and competitor_gtin and client_gtin == competitor_gtin:
-        client_brand = client_product.get('brand', '')
-        competitor_brand = competitor_product.get('brand', '')
-        
-        # If both have brands, they must match when GTINs match
-        if client_brand and competitor_brand:
-            if client_brand != competitor_brand:
-                return False, "brand_mismatch"
-    
-    # If no GTIN or GTINs don't match, don't enforce brand guardrail
-    # This allows fuzzy matching based on title similarity and other signals
-    return True, ""
-
 
 def check_concentration_mismatch(
     client_product: Dict,
@@ -272,57 +191,15 @@ def check_extreme_price_difference(
     return True, ""
 
 
-def check_title_similarity_mismatch(
-    client_product: Dict,
-    competitor_product: Dict,
-    tolerance: float = 0.3
-) -> Tuple[bool, str]:
-    """
-    Check for title similarity mismatch.
-    
-    Reject pairs with very low title similarity. This is particularly important
-    for products without GTIN, where title similarity becomes the primary
-    matching signal.
-    
-    Args:
-        client_product: Normalized client product
-        competitor_product: Normalized competitor product
-        tolerance: Minimum similarity threshold (default 0.3 = 30%)
-        
-    Returns:
-        Tuple of (passed, reason)
-        
-    Examples:
-        - client="sauvage", competitor="sauvage" → (True, "")
-        - client="sauvage", competitor="sauvage edp" → (True, "")
-        - client="sauvage", competitor="flowerbomb" → (False, "title_similarity_too_low")
-    """
-    from difflib import SequenceMatcher
-    
-    client_title = client_product.get('title_core', '')
-    competitor_title = competitor_product.get('title_core', '')
-    
-    # If both have titles, check similarity
-    if client_title and competitor_title:
-        similarity = SequenceMatcher(None, client_title, competitor_title).ratio()
-        if similarity < tolerance:
-            return False, "title_similarity_too_low"
-    
-    return True, ""
-
-
 # ============================================================================
 # Field Mapping Dictionary
 # ============================================================================
 
 GUARDRAIL_FUNCTIONS = {
-    'gtin': check_gtin_mismatch,
-    'brand': check_brand_mismatch,
-    'perfume_concentration': check_concentration_mismatch,
-    'net_weight_ml': check_weight_mismatch,
     'is_set': check_set_bundle_mismatch,
+    'net_weight_ml': check_weight_mismatch,
     'price_normalized_usd': check_extreme_price_difference,
-    'title_core': check_title_similarity_mismatch,
+    'perfume_concentration': check_concentration_mismatch,
 }
 
 
@@ -347,7 +224,7 @@ def apply_guardrails(
                     'net_weight_ml': 0.1,
                     'price_normalized_usd': 0.5,
                 },
-                'enabled': ['gtin', 'brand', 'perfume_concentration', 'net_weight_ml', 'is_set']
+                'enabled': ['is_set', 'net_weight_ml', 'price_normalized_usd', 'perfume_concentration']
             }
         
     Returns:
@@ -361,7 +238,7 @@ def apply_guardrails(
                 'net_weight_ml': 0.1,
                 'price_normalized_usd': 0.5,
             },
-            'enabled': ['gtin', 'brand', 'perfume_concentration', 'net_weight_ml', 'is_set'],
+            'enabled': ['is_set', 'net_weight_ml', 'price_normalized_usd', 'perfume_concentration'],
         }
     
     passed = True
