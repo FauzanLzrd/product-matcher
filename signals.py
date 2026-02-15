@@ -2,40 +2,13 @@
 Signal computation module for product matching system.
 
 This module implements feature computation using a mapped function approach,
-assigning specific weights to each field and computing similarity or relevance
-signals based on normalized data.
+with full configurability through the signals_config module.
 """
 
 import re
-from typing import Dict, List, Tuple, Optional
+from typing import Dict, List, Tuple, Optional, Any, Set
 from difflib import SequenceMatcher
-
-
-# ============================================================================
-# Configuration Constants
-# ============================================================================
-
-# Signal weights configuration
-# Higher weights indicate stronger signals for matching
-DEFAULT_SIGNAL_WEIGHTS = {
-    'gtin': 0.4,          # Strongest signal - unique identifier
-    'mpn': 0.4,           # Strong signal - manufacturer identifier
-    'brand': 0.3,         # Strong signal - brand must match
-    'title_core': 0.2,    # Medium signal - product name similarity
-    'price_normalized_usd': 0.1,  # Weak signal - prices can vary
-    'category_path': 0.1,  # Weak signal - categories can vary
-}
-
-# Signal weights for products without GTIN
-# When GTIN is absent, rely more on fuzzy matching signals
-NO_GTIN_SIGNAL_WEIGHTS = {
-    'gtin': 0.0,           # No GTIN signal available
-    'mpn': 0.4,            # Still strong if available
-    'brand': 0.2,          # Reduced weight - signal, not guardrail
-    'title_core': 0.5,     # Increased weight - primary matching signal
-    'price_normalized_usd': 0.2,  # Increased weight
-    'category_path': 0.1,  # Weak signal - categories can vary
-}
+import signals_config
 
 
 # ============================================================================
@@ -45,7 +18,7 @@ NO_GTIN_SIGNAL_WEIGHTS = {
 def compute_gtin_match(
     client_product: Dict,
     competitor_product: Dict
-) -> Tuple[float, str]:
+) -> Tuple[float, str, bool]:
     """
     Compute GTIN match signal.
     
@@ -56,32 +29,39 @@ def compute_gtin_match(
         competitor_product: Normalized competitor product
         
     Returns:
-        Tuple of (score, reason)
+        Tuple of (score, reason, present)
+        - score: Signal score (0.0 to 1.0)
+        - reason: Reason for the score
+        - present: Whether both products have GTINs
         
     Examples:
-        - client GTIN="123", competitor GTIN="123" → (1.0, "gtin_exact")
-        - client GTIN="123", competitor GTIN="" → (0.0, "")
-        - client GTIN="", competitor GTIN="" → (0.0, "")
+        - client GTIN="123", competitor GTIN="123" → (1.0, "gtin_exact", True)
+        - client GTIN="123", competitor GTIN="456" → (0.0, "gtin_mismatch", True)
+        - client GTIN="123", competitor GTIN="" → (0.0, "", False)
+        - client GTIN="", competitor GTIN="" → (0.0, "", False)
     """
     client_gtin = client_product.get('gtin', '')
     competitor_gtin = competitor_product.get('gtin', '')
     
+    # Check if both have GTINs
+    present = bool(client_gtin) and bool(competitor_gtin)
+    
     # If both have GTINs and they match, strong signal
-    if client_gtin and competitor_gtin and client_gtin == competitor_gtin:
-        return 1.0, "gtin_exact"
+    if present and client_gtin == competitor_gtin:
+        return 1.0, "gtin_exact", present
     
-    # If both have GTINs but don't match, no signal (guardrail should catch this)
-    if client_gtin and competitor_gtin and client_gtin != competitor_gtin:
-        return 0.0, ""
+    # If both have GTINs but don't match, no signal but present
+    if present and client_gtin != competitor_gtin:
+        return 0.0, "gtin_mismatch", present
     
-    # If one or both don't have GTINs, no signal
-    return 0.0, ""
+    # If one or both don't have GTINs, no signal and not present
+    return 0.0, "", present
 
 
 def compute_mpn_match(
     client_product: Dict,
     competitor_product: Dict
-) -> Tuple[float, str]:
+) -> Tuple[float, str, bool]:
     """
     Compute MPN match signal.
     
@@ -92,31 +72,39 @@ def compute_mpn_match(
         competitor_product: Normalized competitor product
         
     Returns:
-        Tuple of (score, reason)
+        Tuple of (score, reason, present)
+        - score: Signal score (0.0 to 1.0)
+        - reason: Reason for the score
+        - present: Whether both products have MPNs
         
     Examples:
-        - client MPN="ABC-123", competitor MPN="ABC-123" → (1.0, "mpn_exact")
-        - client MPN="ABC-123", competitor MPN="" → (0.0, "")
+        - client MPN="ABC-123", competitor MPN="ABC-123" → (1.0, "mpn_exact", True)
+        - client MPN="ABC-123", competitor MPN="XYZ-456" → (0.0, "mpn_mismatch", True)
+        - client MPN="ABC-123", competitor MPN="" → (0.0, "", False)
+        - client MPN="", competitor MPN="" → (0.0, "", False)
     """
     client_mpn = client_product.get('mpn', '')
     competitor_mpn = competitor_product.get('mpn', '')
     
+    # Check if both have MPNs
+    present = bool(client_mpn) and bool(competitor_mpn)
+    
     # If both have MPNs and they match, strong signal
-    if client_mpn and competitor_mpn and client_mpn == competitor_mpn:
-        return 1.0, "mpn_exact"
+    if present and client_mpn == competitor_mpn:
+        return 1.0, "mpn_exact", present
     
-    # If both have MPNs but don't match, no signal
-    if client_mpn and competitor_mpn and client_mpn != competitor_mpn:
-        return 0.0, ""
+    # If both have MPNs but don't match, no signal but present
+    if present and client_mpn != competitor_mpn:
+        return 0.0, "mpn_mismatch", present
     
-    # If one or both don't have MPNs, no signal
-    return 0.0, ""
+    # If one or both don't have MPNs, no signal and not present
+    return 0.0, "", present
 
 
 def compute_brand_match(
     client_product: Dict,
     competitor_product: Dict
-) -> Tuple[float, str]:
+) -> Tuple[float, str, bool]:
     """
     Compute brand match signal.
     
@@ -127,31 +115,39 @@ def compute_brand_match(
         competitor_product: Normalized competitor product
         
     Returns:
-        Tuple of (score, reason)
+        Tuple of (score, reason, present)
+        - score: Signal score (0.0 to 1.0)
+        - reason: Reason for the score
+        - present: Whether both products have brands
         
     Examples:
-        - client brand="dior", competitor brand="dior" → (1.0, "brand_exact")
-        - client brand="dior", competitor brand="" → (0.0, "")
+        - client brand="dior", competitor brand="dior" → (1.0, "brand_exact", True)
+        - client brand="dior", competitor brand="chanel" → (0.0, "brand_mismatch", True)
+        - client brand="dior", competitor brand="" → (0.0, "", False)
+        - client brand="", competitor brand="" → (0.0, "", False)
     """
     client_brand = client_product.get('brand', '')
     competitor_brand = competitor_product.get('brand', '')
     
+    # Check if both have brands
+    present = bool(client_brand) and bool(competitor_brand)
+    
     # If both have brands and they match, strong signal
-    if client_brand and competitor_brand and client_brand == competitor_brand:
-        return 1.0, "brand_exact"
+    if present and client_brand == competitor_brand:
+        return 1.0, "brand_exact", present
     
-    # If both have brands but don't match, no signal (guardrail should catch this)
-    if client_brand and competitor_brand and client_brand != competitor_brand:
-        return 0.0, ""
+    # If both have brands but don't match, no signal but present
+    if present and client_brand != competitor_brand:
+        return 0.0, "brand_mismatch", present
     
-    # If one or both don't have brands, no signal
-    return 0.0, ""
+    # If one or both don't have brands, no signal and not present
+    return 0.0, "", present
 
 
 def compute_title_similarity(
     client_product: Dict,
     competitor_product: Dict
-) -> Tuple[float, str]:
+) -> Tuple[float, str, bool]:
     """
     Compute title similarity signal.
     
@@ -162,18 +158,25 @@ def compute_title_similarity(
         competitor_product: Normalized competitor product
         
     Returns:
-        Tuple of (score, reason)
+        Tuple of (score, reason, present)
+        - score: Signal score (0.0 to 1.0)
+        - reason: Reason for the score
+        - present: Whether both products have title_core
         
     Examples:
-        - client="sauvage eau de parfum", competitor="sauvage edp" → (0.8, "title_similarity")
-        - client="sauvage", competitor="sauvage" → (1.0, "title_exact")
+        - client="sauvage eau de parfum", competitor="sauvage edp" → (0.8, "title_similarity_high", True)
+        - client="sauvage", competitor="sauvage" → (1.0, "title_exact", True)
+        - client="sauvage", competitor="" → (0.0, "", False)
     """
     client_title = client_product.get('title_core', '')
     competitor_title = competitor_product.get('title_core', '')
     
-    # If either title is empty, no signal
-    if not client_title or not competitor_title:
-        return 0.0, ""
+    # Check if both have titles
+    present = bool(client_title) and bool(competitor_title)
+    
+    # If either title is empty, no signal and not present
+    if not present:
+        return 0.0, "", present
     
     # Compute similarity using sequence matcher
     similarity = SequenceMatcher(None, client_title, competitor_title).ratio()
@@ -190,13 +193,13 @@ def compute_title_similarity(
     else:
         reason = ""
     
-    return similarity, reason
+    return similarity, reason, present
 
 
 def compute_price_proximity(
     client_product: Dict,
     competitor_product: Dict
-) -> Tuple[float, str]:
+) -> Tuple[float, str, bool]:
     """
     Compute price proximity signal.
     
@@ -207,19 +210,25 @@ def compute_price_proximity(
         competitor_product: Normalized competitor product
         
     Returns:
-        Tuple of (score, reason)
+        Tuple of (score, reason, present)
+        - score: Signal score (0.0 to 1.0)
+        - reason: Reason for the score
+        - present: Whether both products have price_normalized_usd
         
     Examples:
-        - client=$100, competitor=$100 → (1.0, "price_exact")
-        - client=$100, competitor=$110 → (0.9, "price_proximity_high")
-        - client=$100, competitor=$150 → (0.5, "price_proximity_medium")
+        - client=$100, competitor=$100 → (1.0, "price_exact", True)
+        - client=$100, competitor=$110 → (0.9, "price_proximity_high", True)
+        - client=$100, competitor=$0 → (0.0, "", False)
     """
     client_price = client_product.get('price_normalized_usd', 0.0)
     competitor_price = competitor_product.get('price_normalized_usd', 0.0)
     
-    # If either price is zero, no signal
-    if client_price == 0.0 or competitor_price == 0.0:
-        return 0.0, ""
+    # Check if both have prices
+    present = client_price > 0.0 and competitor_price > 0.0
+    
+    # If either price is zero, no signal and not present
+    if not present:
+        return 0.0, "", present
     
     # Compute relative difference
     max_price = max(client_price, competitor_price)
@@ -240,13 +249,111 @@ def compute_price_proximity(
     else:
         reason = ""
     
-    return score, reason
+    return score, reason, present
+
+
+def compute_weight_proximity(
+    client_product: Dict,
+    competitor_product: Dict
+) -> Tuple[float, str, bool]:
+    """
+    Compute weight/volume proximity signal.
+    
+    Computes how close the weights are. Higher score for closer weights.
+    
+    Args:
+        client_product: Normalized client product
+        competitor_product: Normalized competitor product
+        
+    Returns:
+        Tuple of (score, reason, present)
+        - score: Signal score (0.0 to 1.0)
+        - reason: Reason for the score
+        - present: Whether both products have net_weight_ml
+        
+    Examples:
+        - client=50ml, competitor=50ml → (1.0, "weight_exact", True)
+        - client=50ml, competitor=55ml → (0.9, "weight_proximity_high", True)
+        - client=50ml, competitor=0ml → (0.0, "", False)
+    """
+    client_weight = client_product.get('net_weight_ml', 0.0)
+    competitor_weight = competitor_product.get('net_weight_ml', 0.0)
+    
+    # Check if both have weights
+    present = client_weight > 0.0 and competitor_weight > 0.0
+    
+    # If either weight is zero, no signal and not present
+    if not present:
+        return 0.0, "", present
+    
+    # Compute relative difference
+    max_weight = max(client_weight, competitor_weight)
+    relative_diff = abs(client_weight - competitor_weight) / max_weight
+    
+    # Convert difference to similarity score (closer weights = higher score)
+    score = 1.0 - relative_diff
+    
+    # Determine reason based on score
+    if score >= 0.95:
+        reason = "weight_exact"
+    elif score >= 0.8:
+        reason = "weight_proximity_high"
+    elif score >= 0.6:
+        reason = "weight_proximity_medium"
+    elif score >= 0.4:
+        reason = "weight_proximity_low"
+    else:
+        reason = ""
+    
+    return score, reason, present
+
+
+def compute_concentration_match(
+    client_product: Dict,
+    competitor_product: Dict
+) -> Tuple[float, str, bool]:
+    """
+    Compute perfume concentration match signal.
+    
+    If both products have concentration info and they match, this is a strong signal.
+    
+    Args:
+        client_product: Normalized client product
+        competitor_product: Normalized competitor product
+        
+    Returns:
+        Tuple of (score, reason, present)
+        - score: Signal score (0.0 to 1.0)
+        - reason: Reason for the score
+        - present: Whether both products have perfume_concentration
+        
+    Examples:
+        - client="edp", competitor="edp" → (1.0, "concentration_exact", True)
+        - client="edp", competitor="edt" → (0.0, "concentration_mismatch", True)
+        - client="edp", competitor="" → (0.0, "", False)
+    """
+    client_concentration = client_product.get('perfume_concentration', '')
+    competitor_concentration = competitor_product.get('perfume_concentration', '')
+    
+    # Check if both have concentration
+    present = bool(client_concentration) and bool(competitor_concentration)
+    
+    # If both have concentration and they match, strong signal
+    if present and client_concentration == competitor_concentration:
+        return 1.0, "concentration_exact", present
+    
+    # If both have concentration but don't match, no signal but present
+    if present and client_concentration != competitor_concentration:
+        return 0.0, "concentration_mismatch", present
+    
+    # If one or both don't have concentration, no signal and not present
+    return 0.0, "", present
 
 
 def compute_category_similarity(
     client_product: Dict,
     competitor_product: Dict
-) -> Tuple[float, str]:
+) -> Tuple[float, str, bool]:
     """
     Compute category similarity signal.
     
@@ -257,18 +364,25 @@ def compute_category_similarity(
         competitor_product: Normalized competitor product
         
     Returns:
-        Tuple of (score, reason)
+        Tuple of (score, reason, present)
+        - score: Signal score (0.0 to 1.0)
+        - reason: Reason for the score
+        - present: Whether both products have category_path
         
     Examples:
-        - client="beauty > perfume > women", competitor="beauty > perfume > women" → (1.0, "category_exact")
-        - client="beauty > perfume", competitor="beauty > perfume > women" → (0.7, "category_similarity")
+        - client="beauty > perfume > women", competitor="beauty > perfume > women" → (1.0, "category_exact", True)
+        - client="beauty > perfume", competitor="beauty > perfume > women" → (0.7, "category_similarity", True)
+        - client="beauty > perfume", competitor="" → (0.0, "", False)
     """
     client_category = client_product.get('category_path', '')
     competitor_category = competitor_product.get('category_path', '')
     
-    # If either category is empty, no signal
-    if not client_category or not competitor_category:
-        return 0.0, ""
+    # Check if both have categories
+    present = bool(client_category) and bool(competitor_category)
+    
+    # If either category is empty, no signal and not present
+    if not present:
+        return 0.0, "", present
     
     # Split category paths into components
     client_components = [c.strip() for c in client_category.split('>')]
@@ -279,7 +393,7 @@ def compute_category_similarity(
     total_components = set(client_components) | set(competitor_components)
     
     if not total_components:
-        return 0.0, ""
+        return 0.0, "", present
     
     similarity = len(common_components) / len(total_components)
     
@@ -291,7 +405,7 @@ def compute_category_similarity(
     else:
         reason = ""
     
-    return similarity, reason
+    return similarity, reason, present
 
 
 # ============================================================================
@@ -304,6 +418,8 @@ SIGNAL_FUNCTIONS = {
     'brand': compute_brand_match,
     'title_core': compute_title_similarity,
     'price_normalized_usd': compute_price_proximity,
+    'net_weight_ml': compute_weight_proximity,
+    'perfume_concentration': compute_concentration_match,
     'category_path': compute_category_similarity,
 }
 
@@ -315,8 +431,8 @@ SIGNAL_FUNCTIONS = {
 def compute_signals(
     client_product: Dict,
     competitor_product: Dict,
-    signal_config: Optional[Dict] = None
-) -> Dict:
+    signal_config: Optional[Dict[str, signals_config.SignalConfig]] = None
+) -> Dict[str, Dict[str, Any]]:
     """
     Compute all signals for a product pair.
     
@@ -325,50 +441,102 @@ def compute_signals(
         competitor_product: Normalized competitor product
         signal_config: Optional configuration for signals
             {
-                'weights': {'gtin': 0.4, 'brand': 0.3, ...},
-                'enabled': ['gtin', 'brand', 'title_core', 'price_normalized_usd']
+                'gtin': SignalConfig(weight=0.5, allow_null=True, top_priority=True, enabled=True),
+                'brand': SignalConfig(weight=0.15, allow_null=True, top_priority=False, enabled=True),
+                ...
             }
         
     Returns:
-        Dictionary with signal scores and reasons
+        Dictionary with signal scores, reasons, and present flags
         {
-            'gtin': {'score': 1.0, 'reason': 'gtin_exact'},
-            'brand': {'score': 1.0, 'reason': 'brand_exact'},
+            'gtin': {'score': 1.0, 'reason': 'gtin_exact', 'present': True},
+            'brand': {'score': 1.0, 'reason': 'brand_exact', 'present': True},
             ...
         }
     """
     if signal_config is None:
-        signal_config = {
-            'weights': DEFAULT_SIGNAL_WEIGHTS,
-            'enabled': ['gtin', 'brand', 'title_core', 'price_normalized_usd'],
-        }
+        signal_config = signals_config.get_default_signal_config()
     
     signals = {}
     
     # Get enabled signals
-    enabled_signals = signal_config.get('enabled', list(SIGNAL_FUNCTIONS.keys()))
+    enabled_signals = signals_config.get_enabled_signals(signal_config)
     
     # Compute each signal
-    for field, signal_func in SIGNAL_FUNCTIONS.items():
-        if field not in enabled_signals:
+    for field in enabled_signals:
+        if field not in SIGNAL_FUNCTIONS:
             continue
         
-        # Compute signal
-        score, reason = signal_func(client_product, competitor_product)
+        signal_func = SIGNAL_FUNCTIONS[field]
+        config = signal_config[field]
+        
+        # Compute signal (now returns score, reason, present)
+        score, reason, present = signal_func(client_product, competitor_product)
         
         signals[field] = {
             'score': score,
             'reason': reason,
+            'present': present,
         }
     
     return signals
 
 
+def compute_signals_with_config(
+    client_product: Dict,
+    competitor_product: Dict,
+    signal_config: Optional[Dict[str, signals_config.SignalConfig]] = None
+) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, signals_config.SignalConfig], List[str], Set[str]]:
+    """
+    Compute signals and return configuration, priority signals, and signals for normalization.
+    
+    Args:
+        client_product: Normalized client product
+        competitor_product: Normalized competitor product
+        signal_config: Optional configuration for signals
+        
+    Returns:
+        Tuple of (signals, config, priority_signals, signals_for_normalization)
+        - signals: Dictionary of signal scores, reasons, and present flags
+        - config: Signal configuration
+        - priority_signals: List of top priority signal fields
+        - signals_for_normalization: Set of signal fields to include in weight normalization
+    """
+    # Select configuration based on data availability
+    if signal_config is None:
+        signal_config = signals_config.select_signal_config(client_product, competitor_product)
+    
+    # Compute signals
+    signals = compute_signals(client_product, competitor_product, signal_config)
+    
+    # Get priority signals
+    priority_signals = [
+        field for field, config in signal_config.items()
+        if config.top_priority and config.enabled
+    ]
+    
+    # Determine which signals should be included in normalization
+    # If allow_null=True and field is not present (present=False), exclude from normalization
+    signals_for_normalization = set()
+    for field, config in signal_config.items():
+        if not config.enabled:
+            continue
+        
+        # If allow_null=True and field is not present, exclude from normalization
+        if config.allow_null and not signals.get(field, {}).get('present', False):
+            continue
+        
+        # Otherwise, include in normalization
+        signals_for_normalization.add(field)
+    
+    return signals, signal_config, priority_signals, signals_for_normalization
+
+
 def compute_signals_batch(
     client_products: List[Dict],
     competitor_products: List[Dict],
-    signal_config: Optional[Dict] = None
-) -> List[Tuple[Dict, Dict, Dict]]:
+    signal_config: Optional[Dict[str, signals_config.SignalConfig]] = None
+) -> List[Tuple[Dict, Dict, Dict[str, Dict[str, Any]]]]:
     """
     Compute signals for all pairs of client and competitor products.
     
@@ -384,11 +552,7 @@ def compute_signals_batch(
     
     for client_product in client_products:
         for competitor_product in competitor_products:
-            signals = compute_signals(
-                client_product,
-                competitor_product,
-                signal_config
-            )
+            signals = compute_signals(client_product, competitor_product, signal_config)
             results.append((client_product, competitor_product, signals))
     
     return results
@@ -408,47 +572,21 @@ def get_signal_schema() -> List[str]:
     return list(SIGNAL_FUNCTIONS.keys())
 
 
-def get_default_signal_config() -> Dict:
+def get_default_signal_config() -> Dict[str, signals_config.SignalConfig]:
     """
     Get the default signal configuration.
     
     Returns:
         Default configuration dictionary
     """
-    return {
-        'weights': DEFAULT_SIGNAL_WEIGHTS,
-        'enabled': ['gtin', 'brand', 'title_core', 'price_normalized_usd'],
-    }
+    return signals_config.get_default_signal_config()
 
 
-def get_no_gtin_signal_config() -> Dict:
+def get_no_gtin_signal_config() -> Dict[str, signals_config.SignalConfig]:
     """
     Get the signal configuration for products without GTIN.
-    
-    This configuration increases weights for fuzzy matching signals
-    (title similarity, price proximity) when GTIN is not available.
     
     Returns:
         Configuration dictionary for non-GTIN matching
     """
-    return {
-        'weights': NO_GTIN_SIGNAL_WEIGHTS,
-        'enabled': ['brand', 'title_core', 'price_normalized_usd', 'category_path'],
-    }
-
-
-def normalize_signal_weights(weights: Dict[str, float]) -> Dict[str, float]:
-    """
-    Normalize signal weights to sum to 1.0.
-    
-    Args:
-        weights: Dictionary of signal weights
-        
-    Returns:
-        Normalized weights dictionary
-    """
-    total = sum(weights.values())
-    if total == 0:
-        return weights
-    
-    return {k: v / total for k, v in weights.items()}
+    return signals_config.get_no_gtin_signal_config()

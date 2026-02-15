@@ -8,9 +8,11 @@ sequentially execute normalization, guardrails, signals, and scoring.
 import pandas as pd
 import json
 from typing import Dict, List, Optional, Tuple
+import random
 import normalization
 import guardrails
 import signals
+import signals_config
 import scoring
 
 
@@ -37,6 +39,11 @@ DEFAULT_CONFIG = {
     'output': {
         'min_confidence': 0.5,
         'format': 'json',  # 'json' or 'csv'
+    },
+    'sampling': {
+        'enabled': False,  # Enable sampling to limit client products
+        'sample_size': None,  # Number of client products to process (None = all)
+        'random_seed': 42,  # Random seed for reproducibility
     },
 }
 
@@ -94,6 +101,47 @@ def run_normalization(
     competitor_products = competitor_normalized_df.to_dict('records')
     
     return client_products, competitor_products
+
+
+def sample_client_products(
+    client_products: List[Dict],
+    config: Optional[Dict] = None
+) -> List[Dict]:
+    """
+    Sample client products to limit the number processed.
+    
+    Args:
+        client_products: List of client products
+        config: Configuration dictionary
+        
+    Returns:
+        Sampled list of client products
+    """
+    if config is None:
+        config = DEFAULT_CONFIG
+    
+    sampling_config = config.get('sampling', {})
+    
+    # If sampling is disabled or sample_size is None, return all products
+    if not sampling_config.get('enabled', False):
+        return client_products
+    
+    sample_size = sampling_config.get('sample_size')
+    
+    # If sample_size is None or >= total products, return all products
+    if sample_size is None or sample_size >= len(client_products):
+        return client_products
+    
+    # Set random seed for reproducibility
+    random_seed = sampling_config.get('random_seed', 42)
+    random.seed(random_seed)
+    
+    # Sample client products
+    sampled_products = random.sample(client_products, sample_size)
+    
+    print(f"Sampled {sample_size} client products from {len(client_products)} total (seed={random_seed})")
+    
+    return sampled_products
 
 
 def run_guardrails(
@@ -163,18 +211,31 @@ def run_signals(
     
     signal_config = config.get('signals', {}).get('config', signals.get_default_signal_config())
     
-    results = signals.compute_signals_batch(
-        client_products,
-        competitor_products,
-        signal_config
-    )
+    # Compute signals with configuration for each pair
+    results = []
+    for client_product in client_products:
+        for competitor_product in competitor_products:
+            # Select configuration based on data availability
+            pair_config = signals_config.select_signal_config(client_product, competitor_product)
+            
+            # Compute signals
+            signal_data = signals.compute_signals(client_product, competitor_product, pair_config)
+            
+            # Get weights and priority signals
+            weights = signals_config.get_signal_weights(pair_config)
+            priority_signals = [
+                field for field, cfg in pair_config.items()
+                if cfg.top_priority and cfg.enabled
+            ]
+            
+            results.append((client_product, competitor_product, signal_data, weights, priority_signals))
     
     return results
 
 
 def run_scoring(
     guardrails_results: List[Tuple[Dict, Dict, bool, List[str]]],
-    signals_results: List[Tuple[Dict, Dict, Dict]],
+    signals_results: List[Tuple[Dict, Dict, Dict, Dict, List[str]]],
     config: Optional[Dict] = None
 ) -> List[Dict]:
     """
@@ -182,7 +243,7 @@ def run_scoring(
     
     Args:
         guardrails_results: Results from guardrails
-        signals_results: Results from signals
+        signals_results: Results from signals (client, competitor, signals, weights, priority_signals)
         config: Configuration dictionary
         
     Returns:
@@ -210,13 +271,78 @@ def run_scoring(
     
     scoring_config = config.get('scoring', {}).get('config', scoring.get_default_scoring_config())
     
-    results = scoring.compute_match_scores_batch(
-        guardrails_results,
-        signals_results,
-        scoring_config
-    )
+    # Create lookup dictionary for signals results
+    signals_lookup = {}
+    for client_product, competitor_product, signal_data, weights, priority_signals in signals_results:
+        key = (client_product['product_id'], competitor_product['product_id'])
+        signals_lookup[key] = (signal_data, weights, priority_signals)
+    
+    results = []
+    
+    for client_product, competitor_product, passed, reasons in guardrails_results:
+        key = (client_product['product_id'], competitor_product['product_id'])
+        signal_data, weights, priority_signals = signals_lookup.get(key, ({}, [], []))
+        
+        guardrails_result = (passed, reasons)
+        
+        # Compute score with priority handling
+        match_score = scoring.compute_match_score_with_priority(
+            guardrails_result,
+            signal_data,
+            weights,
+            priority_signals,
+            scoring_config
+        )
+        
+        results.append({
+            'client_product': client_product,
+            'competitor_product': competitor_product,
+            'match_score': match_score,
+        })
     
     return results
+
+
+def convert_config_to_json_serializable(config: Dict) -> Dict:
+    """
+    Convert configuration dictionary to JSON-serializable format.
+    
+    This converts SignalConfig objects to dictionaries and handles other
+    non-serializable types.
+    
+    Args:
+        config: Configuration dictionary that may contain SignalConfig objects
+        
+    Returns:
+        JSON-serializable configuration dictionary
+    """
+    import copy
+    
+    json_config = copy.deepcopy(config)
+    
+    # Convert signals config if present
+    if 'signals' in json_config and 'config' in json_config['signals']:
+        signals_cfg = json_config['signals']['config']
+        if isinstance(signals_cfg, dict):
+            # Check if it contains SignalConfig objects
+            if signals_cfg and isinstance(list(signals_cfg.values())[0], signals_config.SignalConfig):
+                json_config['signals']['config'] = signals_config.config_to_dict(signals_cfg)
+    
+    # Convert guardrails config if present
+    if 'guardrails' in json_config and 'config' in json_config['guardrails']:
+        guardrails_cfg = json_config['guardrails']['config']
+        if isinstance(guardrails_cfg, dict):
+            # Guardrails config should already be JSON-serializable
+            pass
+    
+    # Convert scoring config if present
+    if 'scoring' in json_config and 'config' in json_config['scoring']:
+        scoring_cfg = json_config['scoring']['config']
+        if isinstance(scoring_cfg, dict):
+            # Scoring config should already be JSON-serializable
+            pass
+    
+    return json_config
 
 
 def run_pipeline(
@@ -225,7 +351,10 @@ def run_pipeline(
     config: Optional[Dict] = None
 ) -> Dict:
     """
-    Run the complete product matching pipeline.
+    Run the complete product matching pipeline with memory optimization.
+    
+    This version applies guardrails before signals processing to reduce memory usage.
+    Only pairs that pass guardrails have signals computed and scored.
     
     Args:
         client_path: Path to client products CSV file
@@ -255,20 +384,9 @@ def run_pipeline(
     )
     print(f"Normalized {len(client_products)} client products and {len(competitor_products)} competitor products")
     
-    # Detect if products have GTIN and adjust configuration accordingly
-    client_has_gtin = any(p.get('gtin', '') for p in client_products)
-    competitor_has_gtin = any(p.get('gtin', '') for p in competitor_products)
-    
-    if not client_has_gtin or not competitor_has_gtin:
-        print("\n⚠️  Products without GTIN detected. Using fuzzy matching configuration.")
-        print("   - Brand guardrail disabled for non-GTIN pairs")
-        print("   - Increased weight for title similarity and price proximity")
-        print("   - Added title similarity guardrail (min 30%)")
-        
-        # Update configuration for non-GTIN matching
-        config = config.copy()  # Don't modify the original
-        config['signals']['config'] = signals.get_no_gtin_signal_config()
-        config['scoring']['config']['weights'] = signals.NO_GTIN_SIGNAL_WEIGHTS
+    print("\nApplying sampling to client products...")
+    client_products = sample_client_products(client_products, config)
+    print(f"Processing {len(client_products)} client products")
     
     print("\nRunning guardrails...")
     guardrails_results = run_guardrails(
@@ -279,26 +397,57 @@ def run_pipeline(
     passed_guardrails = sum(1 for _, _, passed, _ in guardrails_results if passed)
     print(f"Guardrails: {passed_guardrails}/{len(guardrails_results)} pairs passed")
     
-    print("\nRunning signals...")
-    signals_results = run_signals(
-        client_products,
-        competitor_products,
-        config
-    )
-    print(f"Computed signals for {len(signals_results)} pairs")
+    # Filter to only pairs that passed guardrails
+    passed_guardrails_results = [
+        (client_product, competitor_product, passed, reasons)
+        for client_product, competitor_product, passed, reasons in guardrails_results
+        if passed
+    ]
     
-    print("\nRunning scoring...")
-    matches = run_scoring(
-        guardrails_results,
-        signals_results,
-        config
-    )
+    print(f"\nRunning signals and scoring on {len(passed_guardrails_results)} pairs that passed guardrails...")
+    
+    # Process signals and scoring in a memory-efficient way
+    # Only compute signals for pairs that passed guardrails
+    matches = []
+    scoring_config = config.get('scoring', {}).get('config', scoring.get_default_scoring_config())
+    
+    for client_product, competitor_product, passed, reasons in passed_guardrails_results:
+        # Compute signals with configuration
+        signal_data, pair_config, priority_signals, signals_for_normalization = signals.compute_signals_with_config(
+            client_product,
+            competitor_product
+        )
+        
+        # Get weights
+        weights = signals_config.get_signal_weights(pair_config)
+        
+        # Compute score with priority handling and signals_for_normalization
+        guardrails_result = (passed, reasons)
+        match_score = scoring.compute_match_score_with_priority(
+            guardrails_result,
+            signal_data,
+            weights,
+            priority_signals,
+            signals_for_normalization,
+            scoring_config
+        )
+        
+        matches.append({
+            'client_product': client_product,
+            'competitor_product': competitor_product,
+            'match_score': match_score,
+        })
+    
     print(f"Computed scores for {len(matches)} pairs")
     
     # Filter matches by confidence
     min_confidence = config.get('output', {}).get('min_confidence', 0.5)
     filtered_matches = scoring.filter_matches_by_confidence(matches, min_confidence)
     print(f"Filtered to {len(filtered_matches)} matches with confidence >= {min_confidence}")
+    
+    # Sort matches by confidence in descending order
+    filtered_matches.sort(key=lambda x: x['match_score']['confidence'], reverse=True)
+    print(f"Sorted matches by confidence (descending)")
     
     # Get statistics
     statistics = scoring.get_match_statistics(filtered_matches)
@@ -310,10 +459,13 @@ def run_pipeline(
     else:
         formatted_matches = filtered_matches
     
+    # Convert config to JSON-serializable format
+    json_config = convert_config_to_json_serializable(config)
+    
     return {
         'matches': formatted_matches,
         'statistics': statistics,
-        'config': config,
+        'config': json_config,
     }
 
 
@@ -448,6 +600,18 @@ if __name__ == "__main__":
         default='json',
         help='Output format (default: json)'
     )
+    parser.add_argument(
+        '--sample-size',
+        type=int,
+        default=None,
+        help='Number of client products to sample (default: all)'
+    )
+    parser.add_argument(
+        '--sample-seed',
+        type=int,
+        default=42,
+        help='Random seed for sampling (default: 42)'
+    )
     
     args = parser.parse_args()
     
@@ -455,6 +619,12 @@ if __name__ == "__main__":
     config = DEFAULT_CONFIG.copy()
     config['output']['min_confidence'] = args.min_confidence
     config['output']['format'] = args.format
+    
+    # Update sampling config if sample-size is provided
+    if args.sample_size is not None:
+        config['sampling']['enabled'] = True
+        config['sampling']['sample_size'] = args.sample_size
+        config['sampling']['random_seed'] = args.sample_seed
     
     # Run pipeline
     main(
